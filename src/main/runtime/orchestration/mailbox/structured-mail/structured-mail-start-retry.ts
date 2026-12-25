@@ -4,18 +4,22 @@ import type { StructuredMailboxPointerHost } from '../structured-pointer/structu
 import { restoredMailHeld } from '../structured-pointer/restored-mail-admission'
 import { StructuredMailAgentCameUp } from './structured-mail-agent-came-up'
 
-/** Bounded exponential backoff for transient start/transport rejections (0 steady-idle wakeups once settled or capped). */
+/** Bounded exponential backoff for transient start/transport rejections (0 steady-idle wakeups once settled). */
 export const DEFAULT_STRUCTURED_MAIL_START_RETRY_DELAYS_MS: readonly number[] = [
   10_000, 30_000, 90_000, 270_000, 600_000
 ]
+
+/** Past the budget, one probe this often while mail stays parked, so a chat that can start again gets it. */
+const STRUCTURED_MAIL_SPENT_RETRY_DELAY_MS = 600_000
 
 type MailboxRetryState = {
   sessionId: string
   /** Total retry backoffs scheduled for this mailbox since last acceptance/forget (shared across refused and rejected). */
   attempts: number
   deadline: number | null
-  /** `rejected` and `final` hold the owner's mail: a retry budget still pending, or a start that cannot succeed. */
-  mode: 'rejected' | 'refused' | 'final' | null
+  /** `rejected` and `final` hold the owner's mail: a retry budget still pending, or a start that cannot succeed.
+   *  `spent` waits for its slow probe and holds nothing. */
+  mode: 'rejected' | 'refused' | 'spent' | 'final' | null
   /** The operations of the final failures that hold it. */
   finals?: readonly string[]
   /** Final failures a later running agent released: probed again like transient ones. */
@@ -55,13 +59,8 @@ export class StructuredMailStartRetry {
       return false
     }
     // A spent budget holds nothing: new mail goes, as a natural probe, and its acceptance recovers the rest.
-    if (state.attempts >= this.delays.length) {
-      return false
-    }
-    state.deadline = now + this.delays[state.attempts]!
-    state.attempts += 1
-    state.mode = 'rejected'
-    this.armTimer(row.mailbox_handle, state.deadline, now)
+    const mode = state.attempts < this.delays.length ? 'rejected' : 'spent'
+    this.scheduleNext(row.mailbox_handle, state, mode, now)
     return false
   }
 
@@ -78,6 +77,7 @@ export class StructuredMailStartRetry {
     if (rows.length === 0) {
       if (
         state.mode === 'rejected' ||
+        state.mode === 'spent' ||
         (state.mode === 'refused' && state.deadline !== null && now >= state.deadline)
       ) {
         this.clearDeadline(mailboxHandle)
@@ -91,7 +91,7 @@ export class StructuredMailStartRetry {
     }
   }
 
-  /** Schedule a bounded retry for a transient pre-admission refusal (e.g. unattached or refused while waking).
+  /** Schedule the next retry for a transient pre-admission refusal (e.g. unattached or refused while waking).
    *  A `final` refusal waits for the chat's next edge, not a timer. */
   scheduleRefused(
     mailboxHandle: string,
@@ -111,16 +111,7 @@ export class StructuredMailStartRetry {
       this.armTimer(mailboxHandle, state.deadline, now)
       return true
     }
-    if (state.attempts >= this.delays.length) {
-      state.deadline = null
-      state.mode = null
-      this.clearTimer(mailboxHandle)
-      return false
-    }
-    state.deadline = now + this.delays[state.attempts]!
-    state.attempts += 1
-    state.mode = 'refused'
-    this.armTimer(mailboxHandle, state.deadline, now)
+    this.scheduleNext(mailboxHandle, state, 'refused', now)
     return true
   }
 
@@ -287,6 +278,22 @@ export class StructuredMailStartRetry {
         this.forget(mailboxHandle)
       }
     }
+  }
+
+  /** The next backoff, or the slow probe once the budget is spent. */
+  private scheduleNext(
+    mailboxHandle: string,
+    state: MailboxRetryState,
+    mode: 'rejected' | 'refused' | 'spent',
+    now: number
+  ): void {
+    const backoff = this.delays[state.attempts]
+    if (backoff !== undefined) {
+      state.attempts += 1
+    }
+    state.deadline = now + (backoff ?? STRUCTURED_MAIL_SPENT_RETRY_DELAY_MS)
+    state.mode = mode
+    this.armTimer(mailboxHandle, state.deadline, now)
   }
 
   private stateFor(mailboxHandle: string, sessionId: string): MailboxRetryState {

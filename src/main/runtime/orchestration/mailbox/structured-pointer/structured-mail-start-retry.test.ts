@@ -173,7 +173,8 @@ describe('structured mail bounded start-failure retries', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     await h.drain(flaky.mailbox)
     expect(h.sends).toHaveLength(3)
-    expect(vi.getTimerCount()).toBe(0)
+    // Only the slow probe waits.
+    expect(vi.getTimerCount()).toBe(1)
 
     const restored = enqueue(db, SESSION_B, 'restored after restart')
     offerRestoredMailOnlyToRunningAgent(restored.mailbox)
@@ -187,7 +188,7 @@ describe('structured mail bounded start-failure retries', () => {
     })
     h.setObs(SESSION_B, 'op-restored', retryableRejection())
     await h.delivery.withdrawStale([restored.mailbox])
-    expect(vi.getTimerCount()).toBe(0)
+    expect(vi.getTimerCount()).toBe(1)
 
     const transient = (rejection: { kind: string }, handedOverAt?: number) =>
       dispatchRejectedByTransientStartFailure({
@@ -515,6 +516,67 @@ describe('structured mail bounded start-failure retries', () => {
     await h.waitSettled()
     expect(h.startAttempts()).toBe(2)
     expect(h.dispatches).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('probes slowly past the retry budget and delivers every parked card once when the chat can start again', async () => {
+    let held = false
+    const h = createHostWiredHarness({ mailHeld: () => held })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const advance = async (ms: number) => {
+      await vi.advanceTimersByTimeAsync(ms)
+      await h.waitSettled()
+    }
+    const operationOf = (id: string) =>
+      h.db.structuredMailSends.getStructuredMailSend(h.mailbox, id)?.operation_id
+
+    h.delivery.deliverForHandle(h.mailbox)
+    await h.waitSettled()
+    for (const delay of [10_000, 30_000, 90_000, 270_000, 600_000]) {
+      await advance(delay)
+    }
+    expect(h.startAttempts()).toBe(6)
+
+    // Past the budget new mail still goes at once, and parks as its own card.
+    const later: string[] = []
+    for (const body of ['second report', 'third report']) {
+      later.push(h.post(body).id)
+      h.delivery.deliverForHandle(h.mailbox)
+      await h.waitSettled()
+    }
+    expect(h.startAttempts()).toBe(8)
+    const parked = later.map(operationOf)
+    expect(new Set([operationOf(h.message.id), ...parked]).size).toBe(3)
+    expect(vi.getTimerCount()).toBe(1)
+
+    // A failed slow probe sends only the oldest card, then waits again.
+    await advance(600_000)
+    expect(h.startAttempts()).toBe(9)
+    expect(operationOf(h.message.id)).toBe(h.sends[8]!.operationId)
+    expect(later.map(operationOf)).toEqual(parked)
+    expect(vi.getTimerCount()).toBe(1)
+
+    // Held mail is not probed; the hold's release edge starts the slow wait again.
+    held = true
+    await advance(600_000)
+    expect(h.startAttempts()).toBe(9)
+    expect(vi.getTimerCount()).toBe(0)
+    held = false
+    h.delivery.onJournalActivity(SESSION_A)
+    await h.waitSettled()
+    expect(h.startAttempts()).toBe(9)
+
+    h.setWriterBusy(false)
+    await advance(600_000)
+    expect(h.unread()).toBe(0)
+    expect(h.dispatches).toHaveLength(3)
+    expect(h.startAttempts()).toBe(12)
+    expect(vi.getTimerCount()).toBe(0)
+
+    await advance(6 * 60 * 60_000)
+    h.delivery.deliverForHandle(h.mailbox)
+    await h.waitSettled()
+    expect(h.startAttempts()).toBe(12)
     expect(vi.getTimerCount()).toBe(0)
   })
 
